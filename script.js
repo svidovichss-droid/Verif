@@ -62,6 +62,11 @@ async function startBarcodeScanner() {
     try {
         console.log('Запуск сканера штрихкодов...');
         
+        // Проверяем поддержку камеры
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error('Ваш браузер не поддерживает доступ к камере');
+        }
+        
         // Показываем контейнер сканера
         scannerContainer.classList.remove('hidden');
         startScannerBtn.classList.add('hidden');
@@ -92,7 +97,7 @@ async function startBarcodeScanner() {
             startBarcodeDetection();
         };
         
-        updateScannerStatus('Сканирование... Наведите камеру на штрихкод');
+        updateScannerStatus('Сканирование... Наведите камеру на цифровой штрихкод');
         
     } catch (error) {
         console.error('Ошибка доступа к камере:', error);
@@ -111,7 +116,7 @@ function stopBarcodeScanner() {
     }
     
     // Останавливаем Quagga
-    if (Quagga.initialized) {
+    if (typeof Quagga !== 'undefined' && Quagga.initialized) {
         Quagga.stop();
     }
     
@@ -122,6 +127,8 @@ function stopBarcodeScanner() {
     switchCameraBtn.classList.add('hidden');
     scanResults.classList.add('hidden');
     scanError.classList.add('hidden');
+    
+    updateScannerStatus('Сканер остановлен');
 }
 
 function toggleCamera() {
@@ -137,6 +144,11 @@ function startBarcodeDetection() {
     if (!scannerActive) return;
     
     try {
+        // Проверяем, что Quagga доступен
+        if (typeof Quagga === 'undefined') {
+            throw new Error('Библиотека Quagga не загружена');
+        }
+        
         Quagga.init({
             inputStream: {
                 name: "Live",
@@ -154,8 +166,6 @@ function startBarcodeDetection() {
                     "ean_reader",
                     "ean_8_reader",
                     "code_39_reader",
-                    "code_39_vin_reader",
-                    "codabar_reader",
                     "upc_reader",
                     "upc_e_reader"
                 ]
@@ -169,7 +179,7 @@ function startBarcodeDetection() {
                 return;
             }
             
-            console.log('Quagga инициализирован');
+            console.log('Quagga инициализирован для цифровых штрихкодов');
             Quagga.start();
             
             // Обработка обнаруженных кодов
@@ -187,14 +197,6 @@ function startBarcodeDetection() {
             });
         });
         
-        Quagga.onProcessed(function(result) {
-            if (!scannerActive) return;
-            
-            if (result) {
-                updateScannerStatus('Сканирование... Наведите на штрихкод');
-            }
-        });
-        
     } catch (error) {
         console.error('Ошибка в работе сканера:', error);
         showScanError('Ошибка сканирования', error.message);
@@ -204,23 +206,65 @@ function startBarcodeDetection() {
 function processScannedBarcode(barcode) {
     console.log('Обработка штрихкода:', barcode);
     
-    // Ищем продукт по штрихкоду упаковки
+    // Очищаем код от возможных нецифровых символов
+    const cleanedBarcode = barcode.replace(/\D/g, '');
+    console.log('Очищенный штрихкод:', cleanedBarcode);
+    
+    if (!cleanedBarcode) {
+        showScanError('Неверный формат', 'Штрихкод должен содержать цифры');
+        return;
+    }
+    
+    // Ищем продукт по разным полям в базе данных
     let foundProduct = null;
     let productCode = null;
+    let searchMethod = '';
     
-    for (const code in products) {
-        const product = products[code];
-        if (product["Штрихкод упаковки"] && product["Штрихкод упаковки"].toString() === barcode) {
-            foundProduct = product;
-            productCode = code;
-            break;
+    // Поиск 1: По коду продукции (основной ключ)
+    if (products[cleanedBarcode]) {
+        foundProduct = products[cleanedBarcode];
+        productCode = cleanedBarcode;
+        searchMethod = 'код продукции';
+    }
+    
+    // Поиск 2: По штрихкоду упаковки
+    if (!foundProduct) {
+        for (const code in products) {
+            const product = products[code];
+            const productBarcode = product["Штрихкод упаковки"];
+            if (productBarcode && productBarcode.toString().replace(/\D/g, '') === cleanedBarcode) {
+                foundProduct = product;
+                productCode = code;
+                searchMethod = 'штрихкод упаковки';
+                break;
+            }
         }
     }
     
-    // Если не нашли по штрихкоду, пробуем найти по коду продукции
-    if (!foundProduct && products[barcode]) {
-        foundProduct = products[barcode];
-        productCode = barcode;
+    // Поиск 3: По частичному совпадению в коде продукции
+    if (!foundProduct) {
+        for (const code in products) {
+            if (code.includes(cleanedBarcode) || cleanedBarcode.includes(code)) {
+                foundProduct = products[code];
+                productCode = code;
+                searchMethod = 'частичное совпадение кода';
+                break;
+            }
+        }
+    }
+    
+    // Поиск 4: По частичному совпадению в штрихкоде упаковки
+    if (!foundProduct) {
+        for (const code in products) {
+            const product = products[code];
+            const productBarcode = product["Штрихкод упаковки"];
+            if (productBarcode && productBarcode.toString().replace(/\D/g, '').includes(cleanedBarcode)) {
+                foundProduct = product;
+                productCode = code;
+                searchMethod = 'частичное совпадение штрихкода';
+                break;
+            }
+        }
     }
     
     if (foundProduct && productCode) {
@@ -228,22 +272,37 @@ function processScannedBarcode(barcode) {
         selectProduct(productCode);
         
         // Показываем результаты сканирования
-        document.getElementById('scannedCode').textContent = barcode;
-        document.getElementById('scannedProduct').textContent = foundProduct["Полное наименование (русское)"];
+        document.getElementById('scannedCode').textContent = cleanedBarcode;
+        document.getElementById('scannedProduct').textContent = 
+            `${foundProduct["Полное наименование (русское)"]} (найдено по: ${searchMethod})`;
         scanResults.classList.remove('hidden');
         
-        updateScannerStatus('✓ Штрихкод успешно распознан');
+        updateScannerStatus(`✓ Штрихкод распознан: ${cleanedBarcode}`);
         
-        // Автоматически останавливаем сканер через 2 секунды
+        // Автоматически останавливаем сканер через 3 секунды
         setTimeout(() => {
             if (scannerActive) {
                 stopBarcodeScanner();
-                showNotification('Данные продукта загружены из штрихкода', 'success');
+                showNotification(`Данные продукта загружены (${searchMethod})`, 'success');
             }
-        }, 2000);
+        }, 3000);
         
     } else {
-        showScanError('Продукт не найден', `Штрихкод "${barcode}" не найден в базе данных. Проверьте правильность штрихкода или обновите базу данных.`);
+        showScanError(
+            'Продукт не найден', 
+            `Штрихкод "${cleanedBarcode}" не найден в базе данных.\n\nПроверьте:\n• Правильность штрихкода\n• Наличие продукта в базе\n• Или попробуйте ввести код вручную`
+        );
+        
+        // Предлагаем ручной ввод
+        setTimeout(() => {
+            if (scannerActive && productSearch) {
+                productSearch.value = cleanedBarcode;
+                productSearch.focus();
+                // Автоматически запускаем поиск
+                const inputEvent = new Event('input', { bubbles: true });
+                productSearch.dispatchEvent(inputEvent);
+            }
+        }, 1000);
     }
 }
 
@@ -262,19 +321,23 @@ function updateScannerStatus(message) {
 
 function retryScan() {
     scanError.classList.add('hidden');
+    scanResults.classList.add('hidden');
+    
     if (scannerActive) {
         // Перезапускаем обнаружение
-        Quagga.offDetected();
-        Quagga.onDetected(function(result) {
-            if (!scannerActive) return;
-            
-            const code = result.codeResult.code;
-            console.log('Обнаружен штрихкод:', code);
+        if (typeof Quagga !== 'undefined') {
             Quagga.offDetected();
-            processScannedBarcode(code);
-        });
+            Quagga.onDetected(function(result) {
+                if (!scannerActive) return;
+                
+                const code = result.codeResult.code;
+                console.log('Повторное сканирование - обнаружен штрихкод:', code);
+                Quagga.offDetected();
+                processScannedBarcode(code);
+            });
+        }
         
-        updateScannerStatus('Сканирование... Наведите камеру на штрихкод');
+        updateScannerStatus('Повторное сканирование... Наведите на цифровой штрихкод');
     } else {
         startBarcodeScanner();
     }
@@ -437,7 +500,7 @@ function hideLastUpdateInfo() {
 // Показать анимацию загрузки на кнопке обновления в футере
 function showRefreshLoading() {
     if (refreshFooterButton) {
-        refreshFooterButton.classList.add('refreshing');
+        refreshFooterButton.innerHTML = '<i class="fas fa-sync-alt fa-spin mr-1"></i> Обновление...';
         refreshFooterButton.disabled = true;
     }
 }
@@ -445,7 +508,7 @@ function showRefreshLoading() {
 // Скрыть анимацию загрузки на кнопке обновления в футере
 function hideRefreshLoading() {
     if (refreshFooterButton) {
-        refreshFooterButton.classList.remove('refreshing');
+        refreshFooterButton.innerHTML = '<i class="fas fa-sync-alt mr-1"></i> Обновить данные';
         refreshFooterButton.disabled = false;
     }
 }
@@ -621,6 +684,8 @@ function processProductsData(productsData) {
         };
     });
     
+    console.log(`Загружено ${Object.keys(products).length} продуктов`);
+    
     // Активируем поля ввода
     activateInputFields();
 }
@@ -629,7 +694,10 @@ function processProductsData(productsData) {
 function activateInputFields() {
     if (productSearch) productSearch.disabled = false;
     if (calculateButton) calculateButton.disabled = false;
-    if (printButton) printButton.classList.remove('hidden');
+    if (printButton) {
+        printButton.classList.remove('hidden');
+        printButton.disabled = true; // Изначально деактивирована
+    }
     if (startScannerBtn) startScannerBtn.disabled = false;
 }
 
@@ -667,9 +735,18 @@ async function forceRefreshData() {
 // Поиск продуктов
 if (productSearch) {
     productSearch.addEventListener('input', function() {
-        const searchTerm = this.value.toLowerCase();
+        const searchTerm = this.value.toLowerCase().trim();
         if (searchResults) searchResults.innerHTML = '';
         if (standardNotificationContainer) standardNotificationContainer.innerHTML = '';
+        
+        // Если введен чистый цифровой код, ищем точное совпадение
+        if (/^\d+$/.test(searchTerm)) {
+            if (products[searchTerm]) {
+                selectProduct(searchTerm);
+                showNotification(`Продукт найден по коду: ${searchTerm}`, 'success');
+                return;
+            }
+        }
         
         if (searchTerm.length < 2) {
             if (searchResults) searchResults.classList.add('hidden');
@@ -735,6 +812,12 @@ function clearFields() {
     if (warningMsg) {
         warningMsg.remove();
         warningMessageAdded = false;
+    }
+    
+    // Скрываем результат
+    const resultDiv = document.getElementById('result');
+    if (resultDiv) {
+        resultDiv.classList.add('hidden');
     }
     
     // Деактивируем кнопку печати при очистке полей
@@ -1097,3 +1180,4 @@ window.startBarcodeScanner = startBarcodeScanner;
 window.stopBarcodeScanner = stopBarcodeScanner;
 window.toggleCamera = toggleCamera;
 window.retryScan = retryScan;
+window.selectProduct = selectProduct;
